@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# testbox - disposable Debian LXCs cloned from template CT 900
+# Usage: testbox new [-t HOURS] [-n NAME] | ls | rm ID...|all | reap
+set -euo pipefail
+
+TEMPLATE=900          # the template CT
+ID_MIN=901            # test boxes live in 901-999, far away from CT 100-111
+ID_MAX=999
+TAG=testbox           # only CTs with this tag can be removed by this script
+DEFAULT_TTL=4         # hours until "reap" deletes a box; 0 = keep forever
+STATE=/var/lib/testbox
+# Leave STATIC_PREFIX empty for DHCP (recommended).
+# Set it to e.g. "192.168.1.2" to give CT 901 -> .201, 902 -> .202 ... (max .249).
+# Only do that if your router's DHCP pool does NOT include .201-.249.
+STATIC_PREFIX=""
+GATEWAY="192.168.1.1"
+BRIDGE="vmbr0"
+
+die()  { echo "error: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "run this as root on the Proxmox host"
+mkdir -p "$STATE"
+
+id_used() {   # true if any CT or VM uses this ID
+  compgen -G "/etc/pve/nodes/*/lxc/$1.conf" >/dev/null ||
+  compgen -G "/etc/pve/nodes/*/qemu-server/$1.conf" >/dev/null
+}
+
+next_id() {
+  local id
+  for ((id=ID_MIN; id<=ID_MAX; id++)); do
+    id_used "$id" || { echo "$id"; return 0; }
+  done
+  return 1
+}
+
+is_testbox() {   # in range AND tagged
+  [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= ID_MIN && $1 <= ID_MAX )) || return 1
+  pct config "$1" 2>/dev/null | grep -Eq "^tags:.*\b${TAG}\b"
+}
+
+box_ip() {
+  pct exec "$1" -- ip -4 -o addr show dev eth0 2>/dev/null \
+    | awk '{print $4}' | cut -d/ -f1 | head -n1
+}
+
+testboxes() {
+  local id
+  for ((id=ID_MIN; id<=ID_MAX; id++)); do
+    id_used "$id" && is_testbox "$id" && echo "$id"
+  done
+  return 0
+}
+
+cmd_new() {
+  local ttl=$DEFAULT_TTL name="" OPTIND opt
+  while getopts "t:n:" opt; do
+    case $opt in
+      t) ttl=$OPTARG ;;
+      n) name=$OPTARG ;;
+      *) die "usage: testbox new [-t HOURS] [-n NAME]" ;;
+    esac
+  done
+  [[ $ttl =~ ^[0-9]+$ ]] || die "-t takes whole hours (0 = keep)"
+  pct config "$TEMPLATE" 2>/dev/null | grep -q '^template: 1' \
+    || die "CT $TEMPLATE does not exist or is not a template yet"
+
+  local id; id=$(next_id) || die "no free ID between $ID_MIN and $ID_MAX"
+  local host=${name:-test$id}
+  [[ $host =~ ^[a-zA-Z0-9-]+$ ]] || die "name may only use letters, digits and -"
+
+  echo "Cloning CT $TEMPLATE -> CT $id ($host) ..."
+  pct clone "$TEMPLATE" "$id" --hostname "$host" \
+    --description "testbox, created $(date '+%F %T')" >/dev/null
+  pct set "$id" --tags "$TAG"
+
+  if [[ -n $STATIC_PREFIX ]]; then
+    local n=$(( id - ID_MIN + 1 ))
+    (( n <= 49 )) || die "static mode only covers CT 901-949"
+    local ip
+    ip="${STATIC_PREFIX}$(printf '%02d' "$n")"
+    pct set "$id" --net0 "name=eth0,bridge=$BRIDGE,ip=$ip/24,gw=$GATEWAY"
+  fi
+
+  if (( ttl > 0 )); then
+    echo $(( $(date +%s) + ttl*3600 )) > "$STATE/$id.expires"
+  fi
+
+  pct start "$id"
+  local ip="" i
+  for ((i=0; i<30; i++)); do
+    ip=$(box_ip "$id" || true)
+    [[ -n $ip ]] && break
+    sleep 1
+  done
+
+  echo
+  echo "  CT $id  $host  ${ip:-<no IP yet, run: testbox ls>}"
+  [[ -n $ip ]] && echo "  ssh root@$ip      or   pct enter $id"
+  (( ttl > 0 )) && echo "  auto-delete in ${ttl}h (testbox reap)" || echo "  kept until you run: testbox rm $id"
+}
+
+cmd_ls() {
+  printf '%-5s %-9s %-16s %-15s %s\n' ID STATUS NAME IP EXPIRES
+  local id st name ip exp
+  for id in $(testboxes); do
+    st=$(pct status "$id" | awk '{print $2}')
+    name=$(pct config "$id" | awk '/^hostname:/ {print $2}')
+    ip="-"; [[ $st == running ]] && ip=$(box_ip "$id" || true)
+    exp="never"
+    [[ -f $STATE/$id.expires ]] && exp=$(date -d "@$(cat "$STATE/$id.expires")" '+%F %H:%M')
+    printf '%-5s %-9s %-16s %-15s %s\n' "$id" "$st" "$name" "${ip:--}" "$exp"
+  done
+}
+
+destroy_one() {
+  local id=$1
+  is_testbox "$id" || { echo "skip $id: not a testbox ($ID_MIN-$ID_MAX with tag $TAG)" >&2; return 0; }
+  if pct status "$id" | grep -q running; then
+    pct stop "$id"
+  fi
+  pct destroy "$id" --purge 1
+  rm -f "$STATE/$id.expires"
+  echo "removed CT $id"
+}
+
+cmd_rm() {
+  (( $# )) || die "usage: testbox rm ID... | all"
+  if [[ $1 == all ]]; then
+    local boxes
+    mapfile -t boxes < <(testboxes)
+    (( ${#boxes[@]} )) || { echo "no test boxes"; return 0; }
+    set -- "${boxes[@]}"
+  fi
+  local id
+  for id in "$@"; do destroy_one "$id"; done
+}
+
+cmd_reap() {
+  local now id; now=$(date +%s)
+  for f in "$STATE"/*.expires; do
+    [[ -e $f ]] || continue
+    id=$(basename "$f" .expires)
+    if ! id_used "$id"; then rm -f "$f"; continue; fi
+    (( $(cat "$f") <= now )) && destroy_one "$id"
+  done
+  return 0
+}
+
+case ${1:-} in
+  new)  shift; cmd_new "$@" ;;
+  ls)   cmd_ls ;;
+  rm)   shift; cmd_rm "$@" ;;
+  reap) cmd_reap ;;
+  *)    echo "usage: testbox new [-t HOURS] [-n NAME] | ls | rm ID...|all | reap"; exit 1 ;;
+esac

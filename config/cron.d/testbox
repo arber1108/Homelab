@@ -1,0 +1,4 @@
+# /etc/cron.d/testbox on the Proxmox host
+# pct lives in /usr/sbin, which cron does not search by default.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/10 * * * * root testbox reap >/var/log/testbox-reap.log 2>&1

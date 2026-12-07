@@ -1,0 +1,7 @@
+# /opt/prometheus-pve-exporter/pve.yml on the PVE exporter LXC (CT 109)
+# Copy to pve.yml and paste the real token value. Never commit the real file.
+default:
+  user: monitoring@pve
+  token_name: prometheus
+  token_value: CHANGE-ME   # read-only token, role PVEAuditor
+  verify_ssl: false        # Proxmox uses a self-signed certificate
